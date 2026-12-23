@@ -66,6 +66,11 @@ from ui_styles import get_custom_css
 # ---------------------------------------------------------------------------
 load_dotenv()
 api_key = os.getenv("GEMINI_API_KEY")
+if not api_key:
+    try:
+        api_key = st.secrets.get("GEMINI_API_KEY")
+    except Exception:
+        api_key = None
 
 st.set_page_config(
     page_title="Optix",
@@ -106,7 +111,11 @@ active_chat = get_active_chat(state)
 st.markdown(get_custom_css(active_ws.get("color", "#10a37f")), unsafe_allow_html=True)
 
 if not api_key:
-    st.error("GEMINI_API_KEY is not set. Add it to your `.env` file and restart the app.")
+    st.error(
+        "GEMINI_API_KEY is not set. Add it to your `.env` file locally, "
+        "or to Streamlit Community Cloud Secrets (`GEMINI_API_KEY = \"...\"`), "
+        "and restart the app."
+    )
     st.stop()
 
 
