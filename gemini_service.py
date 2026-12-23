@@ -13,6 +13,8 @@ from typing import Any, Callable, Iterator
 from google import genai
 from google.genai import types
 
+from storage import ensure_local_cache, read_item_bytes, read_item_text
+
 MODEL_NAME = "gemini-4-hydrogen"
 PROCESSING_TIMEOUT_SECONDS = 900  # 15 min for large meeting recordings
 REMOTE_FILE_TTL_SECONDS = 45 * 3600  # Refresh safely before Gemini's 48h Files API TTL
@@ -192,10 +194,20 @@ def ensure_gemini_file_ready(
 
     local_path = item.get("local_path")
     if not local_path or not os.path.exists(local_path):
+        if item.get("r2_key") and status_cb:
+            status_cb("DOWNLOAD", f"Fetching {item.get('name', 'file')} from cloud storage…")
+        try:
+            local_path = ensure_local_cache(item)
+        except Exception as exc:
+            item["sync_status"] = "error"
+            item["sync_error"] = f"Cloud download failed: {exc}"
+            raise
+
+    if not local_path or not os.path.exists(local_path):
         item["sync_status"] = "error"
-        item["sync_error"] = "Local file is missing."
+        item["sync_error"] = "Stored file is missing from cloud and local cache."
         raise FileNotFoundError(
-            f"Remote file expired and local copy is missing for '{item.get('name')}'."
+            f"Remote file expired and stored copy is missing for '{item.get('name')}'."
         )
 
     resolved_mime = item.get("mime_type") or guess_mime_type(item.get("name") or local_path)
@@ -272,11 +284,9 @@ def _item_to_parts(item: dict[str, Any], idx: int, transcript_sync: bool) -> lis
     if note:
         label += f" Note: {note}"
 
-    local_path = item.get("local_path")
-
     if category == "text":
-        if local_path and os.path.exists(local_path):
-            raw = Path(local_path).read_text(encoding="utf-8", errors="replace")
+        raw = read_item_text(item)
+        if raw is not None:
             ext = os.path.splitext(name)[1].lower()
             body = parse_subtitle_cues(raw, ext) if (transcript_sync and ext in (".srt", ".vtt")) else raw
             if len(body) > MAX_TEXT_CHARS:
@@ -284,12 +294,13 @@ def _item_to_parts(item: dict[str, Any], idx: int, transcript_sync: bool) -> lis
             return [types.Part.from_text(text=f"{label}\n```\n{body}\n```")]
         return []
 
-    if not needs_remote_upload(item) and local_path and os.path.exists(local_path):
-        raw_bytes = Path(local_path).read_bytes()
-        return [
-            types.Part.from_text(text=label),
-            types.Part.from_bytes(data=raw_bytes, mime_type=mime_type),
-        ]
+    if not needs_remote_upload(item):
+        raw_bytes = read_item_bytes(item)
+        if raw_bytes is not None:
+            return [
+                types.Part.from_text(text=label),
+                types.Part.from_bytes(data=raw_bytes, mime_type=mime_type),
+            ]
 
     gemini_uri = item.get("gemini_uri")
     if gemini_uri:

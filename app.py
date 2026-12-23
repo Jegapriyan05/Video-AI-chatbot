@@ -39,6 +39,7 @@ from storage import (
     SPEED_MODES,
     SUPPORTED_EXTENSIONS,
     WORKSPACE_ACCENTS,
+    StorageError,
     add_message,
     auto_title_chat,
     create_chat,
@@ -51,12 +52,17 @@ from storage import (
     get_active_chat,
     get_active_contents,
     get_active_workspace,
+    get_presigned_url,
+    get_storage_label,
+    is_r2_configured,
+    item_has_stored_file,
     list_chats_sorted,
     load_state,
+    read_item_text,
     reconcile_disk_uploads,
     remove_content_item,
     save_state,
-    save_uploaded_stream,
+    save_uploaded_content,
     switch_workspace,
 )
 from ui_styles import get_custom_css
@@ -80,7 +86,11 @@ st.set_page_config(
 )
 
 if "studio" not in st.session_state:
-    st.session_state.studio = load_state()
+    try:
+        st.session_state.studio = load_state()
+    except StorageError as exc:
+        st.error(f"Cloud storage error: {exc}")
+        st.stop()
     recovered_files = reconcile_disk_uploads(st.session_state.studio)
     if recovered_files:
         names = ", ".join(r["name"] for r in recovered_files[:3])
@@ -132,7 +142,10 @@ client = get_client(api_key)
 # ---------------------------------------------------------------------------
 USER_AVATAR = ":material/person:"
 ASSISTANT_AVATAR = ":material/neurology:"
-UPLOAD_STAGES = ("CACHE", "UPLOAD", "INDEX", "READY")
+
+
+def _upload_stages() -> tuple[str, ...]:
+    return ("CLOUD", "UPLOAD", "INDEX", "READY") if is_r2_configured() else ("CACHE", "UPLOAD", "INDEX", "READY")
 
 
 def _safe_url(url: str) -> str:
@@ -180,14 +193,40 @@ def render_industrial_loader_html(
 
 
 def _safe_media_preview(item: dict[str, Any], key_prefix: str = "prev") -> None:
-    """Render media previews safely without crashing reruns or auto-loading huge videos."""
+    """Render media previews safely from local cache or Cloudflare R2 signed URLs."""
     local_path = item.get("local_path")
-    if not local_path or not os.path.exists(local_path):
-        st.caption("Local cached file not found.")
+    has_local = bool(local_path and os.path.exists(local_path))
+    has_r2 = bool(item.get("r2_key") and is_r2_configured())
+    if not has_local and not has_r2:
+        st.caption("Stored file not found.")
         return
+
     cat = item.get("category")
     size = int(item.get("size") or 0)
     try:
+        if cat == "text":
+            raw = read_item_text(item)
+            if raw is None:
+                st.caption("Text file unavailable.")
+                return
+            ext = os.path.splitext(item["name"])[1].lower()
+            preview = parse_subtitle_cues(raw, ext) if ext in (".srt", ".vtt") else raw
+            st.code(preview[:5000] + ("\n…[truncated preview]" if len(preview) > 5000 else ""), language="text")
+            return
+
+        if cat == "document":
+            st.info("PDF ready for Gemini multimodal analysis (visual layout + text).")
+            if has_r2:
+                url = get_presigned_url(item)
+                if url:
+                    st.link_button("Open PDF", url, icon=":material/open_in_new:")
+            return
+
+        media_source: str | None = local_path if has_local else get_presigned_url(item)
+        if not media_source:
+            st.caption("Preview URL unavailable.")
+            return
+
         if cat == "video":
             if size > 30 * 1024 * 1024:
                 load_prev = st.checkbox(
@@ -196,20 +235,13 @@ def _safe_media_preview(item: dict[str, Any], key_prefix: str = "prev") -> None:
                     key=f"{key_prefix}_load_{item['id']}",
                 )
                 if load_prev:
-                    st.video(local_path)
+                    st.video(media_source)
             else:
-                st.video(local_path)
+                st.video(media_source)
         elif cat == "audio":
-            st.audio(local_path)
+            st.audio(media_source)
         elif cat == "image":
-            st.image(local_path, use_container_width=True)
-        elif cat == "text":
-            raw = Path(local_path).read_text(encoding="utf-8", errors="replace")
-            ext = os.path.splitext(item["name"])[1].lower()
-            preview = parse_subtitle_cues(raw, ext) if ext in (".srt", ".vtt") else raw
-            st.code(preview[:5000] + ("\n…[truncated preview]" if len(preview) > 5000 else ""), language="text")
-        else:
-            st.info("PDF ready for Gemini multimodal analysis (visual layout + text).")
+            st.image(media_source, use_container_width=True)
     except Exception as exc:
         st.caption(f"Preview unavailable: {exc}")
 
@@ -218,10 +250,11 @@ def sync_content_item(item: dict[str, Any]) -> bool:
     """Sync a single cached content item to Gemini Files API with persistent state updates."""
     panel = st.empty()
     filename = item.get("name", "file")
+    stages = _upload_stages()
 
     def show(stage: str, detail: str) -> None:
         panel.markdown(
-            render_industrial_loader_html(stage=stage, detail=detail, steps=UPLOAD_STAGES),
+            render_industrial_loader_html(stage=stage, detail=detail, steps=stages),
             unsafe_allow_html=True,
         )
 
@@ -266,6 +299,9 @@ def ingest_uploaded_files(
     panel = st.empty()
     total = len(uploaded_files)
     t0 = time.monotonic()
+    using_r2 = is_r2_configured()
+    stages = _upload_stages()
+    store_stage = "CLOUD" if using_r2 else "CACHE"
 
     def show_progress(file_idx: int, stage: str, detail: str, pct: int | None = None) -> None:
         prefix = f"[{file_idx}/{total}] " if total > 1 else ""
@@ -274,7 +310,7 @@ def ingest_uploaded_files(
                 stage=stage,
                 detail=f"{prefix}{detail}",
                 percent=pct,
-                steps=UPLOAD_STAGES,
+                steps=stages,
             ),
             unsafe_allow_html=True,
         )
@@ -315,11 +351,18 @@ def ingest_uploaded_files(
                 show_progress(idx, "READY", f"Re-linked {filename} ({format_bytes(reported_size)})", base_pct + int(100 / total))
             continue
 
-        show_progress(idx, "CACHE", f"Saving {filename}…", base_pct + 10)
+        save_msg = f"Uploading {filename} to Cloudflare R2…" if using_r2 else f"Saving {filename}…"
+        show_progress(idx, store_stage, save_msg, base_pct + 10)
         try:
-            content_id, local_path, size = save_uploaded_stream(ws["id"], filename, uf)
+            content_id, staged_path, r2_key, size = save_uploaded_content(
+                ws["id"],
+                filename,
+                uf,
+                mime_type=mime_type,
+            )
         except Exception as exc:
-            errors.append(f"{filename}: failed to save locally ({exc})")
+            dest_lbl = "cloud storage" if using_r2 else "locally"
+            errors.append(f"{filename}: failed to save {dest_lbl} ({exc})")
             continue
 
         item: dict[str, Any] = {
@@ -328,7 +371,9 @@ def ingest_uploaded_files(
             "category": category,
             "mime_type": mime_type,
             "size": size,
-            "local_path": local_path,
+            "storage": "r2" if r2_key else "local",
+            "r2_key": r2_key,
+            "local_path": None if r2_key else staged_path,
             "gemini_name": None,
             "gemini_uri": None,
             "uploaded_at": 0.0,
@@ -338,7 +383,7 @@ def ingest_uploaded_files(
             "sync_error": "",
         }
 
-        # Persist BEFORE remote upload so refreshes/timeouts never orphan files on disk
+        # Persist BEFORE remote Gemini upload so refreshes/timeouts never orphan files
         ws.setdefault("contents", []).append(item)
         save_state(state)
 
@@ -346,7 +391,7 @@ def ingest_uploaded_files(
             if needs_remote_upload(item):
                 gemini_file = upload_and_wait(
                     client,
-                    local_path=local_path,
+                    local_path=staged_path,
                     display_name=filename,
                     mime_type=mime_type,
                     status_cb=lambda stg, msg, _i=idx: show_progress(_i, stg, msg, None),
@@ -371,11 +416,12 @@ def ingest_uploaded_files(
 
             attached_names.append(filename)
         except Exception as exc:
-            # Keep local file cached on disk so user can retry Sync without re-uploading from browser
+            # Keep stored file so user can retry Sync without re-uploading from browser
             item["sync_status"] = "error"
             item["sync_error"] = str(exc)
             save_state(state)
-            errors.append(f"{filename}: {exc} (saved locally — click Retry Sync in Content)")
+            saved_lbl = "saved to cloud" if r2_key else "saved locally"
+            errors.append(f"{filename}: {exc} ({saved_lbl} — click Retry Sync in Content)")
 
     elapsed = time.monotonic() - t0
     if errors:
@@ -936,6 +982,14 @@ with tb_right:
             st.rerun()
 
         st.divider()
+        st.caption(f"Storage: **{get_storage_label()}**")
+        if is_r2_configured():
+            if st.button("Refresh from cloud", icon=":material/cloud_sync:", use_container_width=True):
+                try:
+                    st.session_state.studio = load_state()
+                    st.rerun()
+                except StorageError as exc:
+                    st.error(f"Could not refresh from cloud: {exc}")
         st.download_button(
             "Export Markdown",
             data=export_chat_markdown(active_ws, active_chat),
@@ -1234,17 +1288,20 @@ elif st.session_state.active_view == "Content":
     active_cnt = sum(1 for c in contents if c.get("active", True))
     media_cnt = sum(1 for c in contents if c.get("category") in ("video", "audio"))
 
+    storage_stat_lbl = "Cloud Storage Used" if is_r2_configured() else "Storage Used"
     st.markdown(
         f"""
         <div class="vm-stat-grid">
             <div class="vm-stat"><div class="vm-stat-val">{len(contents)}</div><div class="vm-stat-lbl">Total Files</div></div>
             <div class="vm-stat"><div class="vm-stat-val">{active_cnt}</div><div class="vm-stat-lbl">Active in Chat</div></div>
             <div class="vm-stat"><div class="vm-stat-val">{media_cnt}</div><div class="vm-stat-lbl">Videos &amp; Audio</div></div>
-            <div class="vm-stat"><div class="vm-stat-val">{format_bytes(total_size)}</div><div class="vm-stat-lbl">Storage Used</div></div>
+            <div class="vm-stat"><div class="vm-stat-val">{format_bytes(total_size)}</div><div class="vm-stat-lbl">{storage_stat_lbl}</div></div>
         </div>
         """,
         unsafe_allow_html=True,
     )
+    if not is_r2_configured():
+        st.caption("Using local desktop storage. Add Cloudflare R2 credentials to switch to cloud storage.")
     uploaded_batch = st.file_uploader(
         "Drop files here",
         type=[ext.lstrip(".") for ext in SUPPORTED_EXTENSIONS.keys()],
@@ -1299,9 +1356,10 @@ elif st.session_state.active_view == "Content":
 
             with st.container(border=True):
                 hc1, hc2, hc3 = st.columns([5, 1.4, 0.9])
+                storage_tag = "R2" if item.get("r2_key") else "LOCAL"
                 with hc1:
                     st.markdown(f"**{meta['icon']} {item['name']}**")
-                    st.caption(f"{meta['label']} · {format_bytes(item.get('size', 0))} · {sync_label}")
+                    st.caption(f"{meta['label']} · {format_bytes(item.get('size', 0))} · {sync_label} · {storage_tag}")
                 with hc2:
                     toggled = st.toggle(
                         "In chat",
@@ -1343,8 +1401,7 @@ elif st.session_state.active_view == "Content":
                     item["note"] = note_val
                     save_state(state)
 
-                local_path = item.get("local_path")
-                if local_path and os.path.exists(local_path):
+                if item_has_stored_file(item):
                     with st.expander("Preview content", expanded=False):
                         _safe_media_preview(item, key_prefix="lib")
     else:
